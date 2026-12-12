@@ -11,7 +11,6 @@ concurrency:
 
 permissions:
   contents: write
-  workflows: write
 
 jobs:
   sync:
@@ -23,7 +22,19 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Check whether the pull request still needs keeping current
+      - name: Check whether the sync has already been retired
+        id: active
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/contents/sync-disabled" > /dev/null 2>&1; then
+            echo "retired=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "retired=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check the pull request and whether the work landed upstream
+        if: steps.active.outputs.retired == 'false'
         id: state
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -34,36 +45,44 @@ jobs:
           echo "landed=$landed" >> "$GITHUB_OUTPUT"
 
       - name: Fetch upstream
+        if: steps.active.outputs.retired == 'false'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add upstream https://github.com/Vaultite/vaultite.git
           git fetch upstream main
 
-      # Merging, rather than fast-forwarding, keeps this workflow file on the fork's main.
+      # GITHUB_TOKEN cannot push workflow-file changes: upstream's workflow files are deliberately left out.
       - name: Update the fork's main
+        if: steps.active.outputs.retired == 'false'
         run: |
           git checkout main
-          before=$(git rev-parse HEAD)
-          git merge --no-edit upstream/main
-          if [ "$(git rev-parse HEAD)" != "$before" ]; then git push origin main; fi
+          git merge --no-commit --no-ff upstream/main
+          git checkout HEAD -- .github/workflows
+          git clean -fd .github/workflows
+          if ! git diff --cached --quiet; then
+            git commit -m "Merge upstream/main into the fork"
+            git push origin main
+          fi
 
-      # The PR is no longer worth updating once it closes, or once the same work has landed upstream.
-      - name: Retire the automatic sync
-        if: steps.state.outputs.pr != 'open' || steps.state.outputs.landed != ''
+      - name: Retire the sync once the pull request closes or the work lands upstream
+        if: steps.active.outputs.retired == 'false' && (steps.state.outputs.pr != 'open' || steps.state.outputs.landed != '')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "PR state: ${{ steps.state.outputs.pr }}; landed upstream: ${{ steps.state.outputs.landed || 'no' }}"
-          sha=$(gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows/sync-fork.yml?ref=main" --jq .sha)
-          gh api -X DELETE "repos/$GITHUB_REPOSITORY/contents/.github/workflows/sync-fork.yml" \
-            -f message="chore(ci): remove automatic fork sync now the work has landed" \
-            -f sha="$sha" -f branch=main
+          echo "PR: ${{ steps.state.outputs.pr }}; landed upstream: ${{ steps.state.outputs.landed || 'no' }}"
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/sync-disabled" \
+            -f message="chore: stop automatic fork sync now the work has landed" \
+            -f content="$(printf 'Automatic fork sync retired.\n' | base64 | tr -d '\n')"
 
       - name: Update the pull request branch
-        if: steps.state.outputs.pr == 'open' && steps.state.outputs.landed == ''
+        if: steps.active.outputs.retired == 'false' && steps.state.outputs.pr == 'open' && steps.state.outputs.landed == ''
         run: |
           git checkout -B docker-server-image origin/docker-server-image
-          before=$(git rev-parse HEAD)
-          git merge --no-edit upstream/main
-          if [ "$(git rev-parse HEAD)" != "$before" ]; then git push origin docker-server-image; fi
+          git merge --no-commit --no-ff upstream/main
+          git checkout HEAD -- .github/workflows
+          git clean -fd .github/workflows
+          if ! git diff --cached --quiet; then
+            git commit -m "Merge upstream/main into the pull request branch"
+            git push origin docker-server-image
+          fi
