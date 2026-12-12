@@ -11,6 +11,7 @@ concurrency:
 
 permissions:
   contents: write
+  workflows: write
 
 jobs:
   sync:
@@ -22,41 +23,45 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      # Once the PR lands there is nothing left to keep current: remove this workflow from the fork's main.
-      - name: Check the pull request and retire when it closes
-        id: pr
+      - name: Check whether the pull request still needs keeping current
+        id: state
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          state=$(gh api repos/Vaultite/vaultite/pulls/111 --jq .state)
-          echo "state=$state" >> "$GITHUB_OUTPUT"
-          if [ "$state" != open ]; then
-            echo "PR #111 is $state; removing the automatic sync."
-            sha=$(gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows/sync-fork.yml?ref=main" --jq .sha)
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/contents/.github/workflows/sync-fork.yml" \
-              -f message="chore(ci): remove automatic fork sync after the pull request closed" \
-              -f sha="$sha" -f branch=main || true
-          fi
+          pr=$(gh api repos/Vaultite/vaultite/pulls/111 --jq .state)
+          landed=$(gh api repos/Vaultite/vaultite/contents/Dockerfile --jq .name 2>/dev/null || true)
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          echo "landed=$landed" >> "$GITHUB_OUTPUT"
 
-      - name: Fetch upstream and prepare to merge
-        if: steps.pr.outputs.state == 'open'
+      - name: Fetch upstream
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add upstream https://github.com/Vaultite/vaultite.git
           git fetch upstream main
 
+      # Merging, rather than fast-forwarding, keeps this workflow file on the fork's main.
       - name: Update the fork's main
-        if: steps.pr.outputs.state == 'open'
         run: |
           git checkout main
           before=$(git rev-parse HEAD)
-          # A merge rather than a fast-forward keeps this workflow file on main.
           git merge --no-edit upstream/main
           if [ "$(git rev-parse HEAD)" != "$before" ]; then git push origin main; fi
 
+      # The PR is no longer worth updating once it closes, or once the same work has landed upstream.
+      - name: Retire the automatic sync
+        if: steps.state.outputs.pr != 'open' || steps.state.outputs.landed != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "PR state: ${{ steps.state.outputs.pr }}; landed upstream: ${{ steps.state.outputs.landed || 'no' }}"
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows/sync-fork.yml?ref=main" --jq .sha)
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/contents/.github/workflows/sync-fork.yml" \
+            -f message="chore(ci): remove automatic fork sync now the work has landed" \
+            -f sha="$sha" -f branch=main
+
       - name: Update the pull request branch
-        if: steps.pr.outputs.state == 'open'
+        if: steps.state.outputs.pr == 'open' && steps.state.outputs.landed == ''
         run: |
           git checkout -B docker-server-image origin/docker-server-image
           before=$(git rev-parse HEAD)
